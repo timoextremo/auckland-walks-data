@@ -2,7 +2,7 @@
 """Candidate route measurements only. No access/closure/completion inference.
 Public data only; no spreadsheet data, home location, or personal GPS.
 """
-import json, re, unicodedata, pathlib, time
+import json, re, unicodedata, pathlib, time, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 import requests
 from pyproj import Transformer
@@ -16,7 +16,7 @@ REGIONS={
  "Aotea": ((175.24,-36.36,175.57,-35.96),["onepoto","wairarapa","line w","te ahumata","withey","south fork","island bay","dolphin bay","ross bay"]),
  "Kawau": ((174.77,-36.49,174.95,-36.37),["coppermine","copper mine","schoolhouse bay","dispute cove","coach road"]),
  "Motuora": ((174.77,-36.54,174.83,-36.48),["still bay","macrocarpa bay","northern loop","motuora"]),
- "Rangitoto": ((174.83,-36.83,174.93,-36.74),["islington bay","wilson park","summit track"]),
+ "Rangitoto": ((174.83,-36.83,174.93,-36.74),["islington bay","wilson park","summit track","rangitoto wharf"]),
  "Tiritiri": ((174.86,-36.63,174.93,-36.57),["ridge road","ridge track","ngati paoa","northeast bay","north east bay","east coast","island loop","kawerau","wattle","hobbs beach"]),
  "Waitawa": ((175.12,-36.99,175.24,-36.89),["pawhetau","valley loop","valley track","te aroaro","mataitai bay","waitawa bay","farm track"]),
  "Tawharanui": ((174.78,-36.41,174.95,-36.34),["mystery walk","ecology trail"]),
@@ -67,6 +67,47 @@ def doc_region(box,terms):
         # Keep every local feature for review: combined names may hide target routes.
         rows.append({"attrs":a,"name_match":relevant(a.get("name",""),terms),"metrics":line_metrics(f.get("geometry",{}).get("paths",[]))})
     return {"feature_count":len(feats),"features":rows}
+def small_map_region(box,terms):
+    """At most 12 small requests; deduplicate full OSM ways and never bridge missing nodes."""
+    import math
+    w,s,e,n=box
+    nx=max(1,math.ceil((e-w)/.035));ny=max(1,math.ceil((n-s)/.025))
+    if nx*ny>12:raise RuntimeError("Tile cap exceeded")
+    nodes={};ways={};relations={}
+    for i in range(nx):
+        for j in range(ny):
+            bounds=(w+(e-w)*i/nx,s+(n-s)*j/ny,w+(e-w)*(i+1)/nx,s+(n-s)*(j+1)/ny)
+            r=session.get("https://api.openstreetmap.org/api/0.6/map",params={"bbox":",".join(f"{v:.7f}" for v in bounds)},timeout=35)
+            r.raise_for_status()
+            if len(r.content)>12000000:raise RuntimeError("OSM map tile too large")
+            root=ET.fromstring(r.content)
+            for node in root.findall("node"):nodes[node.attrib["id"]]=node
+            for way in root.findall("way"):ways[way.attrib["id"]]=way
+            for rel in root.findall("relation"):relations[rel.attrib["id"]]=rel
+            time.sleep(.3)
+    def tags(el):return {t.attrib["k"]:t.attrib["v"] for t in el.findall("tag")}
+    def geom(way):
+        ids=[v.attrib["ref"] for v in way.findall("nd")]
+        if any(i not in nodes for i in ids):return []
+        return [{"lon":float(nodes[i].attrib["lon"]),"lat":float(nodes[i].attrib["lat"])} for i in ids]
+    def landmark(t):return relevant(t.get("name",""),["wharf","lighthouse","lookout","mansion house"])
+    result=[]
+    for key,way in ways.items():
+        t=tags(way)
+        if (t.get("highway") and relevant(t.get("name",""),terms)) or landmark(t):
+            result.append({"type":"way","id":int(key),"tags":t,"geometry":geom(way)})
+    for key,node in nodes.items():
+        t=tags(node)
+        if landmark(t):result.append({"type":"node","id":int(key),"tags":t,"lat":float(node.attrib["lat"]),"lon":float(node.attrib["lon"])})
+    for key,rel in relations.items():
+        t=tags(rel)
+        if t.get("route") in {"hiking","foot","walking"} and relevant(t.get("name",""),terms):
+            members=[m.attrib["ref"] for m in rel.findall("member") if m.attrib["type"]=="way"]
+            # Incomplete relation must not produce a deceptively short measurement.
+            geoms=[geom(ways[i]) for i in members if i in ways]
+            result.append({"type":"relation","id":int(key),"tags":t,"members":[{"type":"way","geometry":g} for g in geoms] if len(geoms)==len(members) and all(geoms) else []})
+    return {"elements":result}
+
 def osm_region(box,terms):
     # One named-way/relation request per region. All coordinates are public.
     w,s,e,n=box
@@ -76,8 +117,17 @@ def osm_region(box,terms):
         return "".join({"a":"[aā]","e":"[eē]","i":"[iī]","o":"[oō]","u":"[uū]"," ":"[ _-]*"}.get(c,re.escape(c)) for c in x)
     pattern="|".join(rx(t) for t in terms)
     bbox=f"{s},{w},{n},{e}"
-    query=f'[out:json][timeout:35];(way["highway"]["name"~"{pattern}",i]({bbox});relation["route"~"hiking|foot|walking"]["name"~"{pattern}",i]({bbox}););out tags geom;'
-    data=get_json("https://overpass-api.de/api/interpreter",{"data":query})
+    query=f'[out:json][timeout:30];(way["highway"]["name"~"{pattern}",i]({bbox});relation["route"~"hiking|foot|walking"]["name"~"{pattern}",i]({bbox});nwr["name"~"wharf|lighthouse|lookout|mansion house",i]({bbox}););out geom;'
+    try:
+        data=get_json("https://overpass.kumi.systems/api/interpreter",{"data":query})
+        if data.get("remark") or not isinstance(data.get("elements"),list):raise RuntimeError("Invalid mirror response")
+        source="Overpass mirror"
+    except Exception as exc:
+        # Avoid downloading entire islands in large map API requests. Small areas only.
+        if (e-w)*(n-s)>0.009:raise RuntimeError("Mirror failed; region too large for bounded map fallback") from exc
+        data=small_map_region(box,terms)
+        source="OSM API tiled map"
+
     if data.get("remark"):raise RuntimeError(data["remark"])
     if not isinstance(data.get("elements"),list):raise RuntimeError("Missing OSM elements")
     rows=[]
@@ -85,8 +135,9 @@ def osm_region(box,terms):
         tags=el.get("tags",{})
         ways=[el] if el["type"]=="way" else [m for m in el.get("members",[]) if m.get("type")=="way"]
         paths=[[(p["lon"],p["lat"]) for p in w.get("geometry",[]) if "lon" in p and "lat" in p] for w in ways]
-        rows.append({"type":el["type"],"id":el["id"],"name":tags.get("name"),"tags":{k:tags[k] for k in ["highway","route","access","foot","surface","oneway"] if k in tags},"metrics":line_metrics(paths,True)})
-    return {"element_count":len(rows),"features":rows}
+        rows.append({"type":el["type"],"id":el["id"],"name":tags.get("name"),"tags":{k:tags[k] for k in ["highway","route","access","foot","surface","oneway"] if k in tags},"metrics":line_metrics(paths,True),
+                     "point_nztm":list(tx.transform(el["lon"],el["lat"])) if el["type"]=="node" and "lon" in el and "lat" in el else None})
+    return {"source":source,"element_count":len(rows),"features":rows}
 def main():
     import argparse
     ap=argparse.ArgumentParser(); ap.add_argument("--region",choices=list(REGIONS));ap.add_argument("--self-test",action="store_true");args=ap.parse_args()
