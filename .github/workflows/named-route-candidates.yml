@@ -1,0 +1,32 @@
+name: Final targeted walking route topology audit
+on:
+  pull_request:
+    paths:
+      - 'scripts/named_route_candidates.py'
+      - '.github/workflows/named-route-candidates.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        region: [Aotea, Kawau, Motuora, Rangitoto, Tiritiri, Waitawa, Tawharanui, 'Symonds Street Cemetery']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --quiet 'shapely>=2.0' 'pyproj>=3.5' 'requests>=2.31'
+      - run: python scripts/named_route_candidates.py --self-test
+      - run: python scripts/named_route_candidates.py --region "${{ matrix.region }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "named-route-${{ matrix.region }}"
+          path: named-route-candidates.json
+          if-no-files-found: warn
