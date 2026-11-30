@@ -1,4 +1,4 @@
-name: Named walking route geometry candidates
+name: Final targeted walking route topology audit
 on:
   pull_request:
     paths:
@@ -10,10 +10,10 @@ permissions:
 jobs:
   candidate:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
         region: [Aotea, Kawau, Motuora, Rangitoto, Tiritiri, Waitawa, Tawharanui, 'Symonds Street Cemetery']
     steps:
