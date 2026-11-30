@@ -1,164 +1,129 @@
 #!/usr/bin/env python3
-"""Candidate route measurements only. No access/closure/completion inference.
-Public data only; no spreadsheet data, home location, or personal GPS.
-"""
-import json, re, unicodedata, pathlib, time, xml.etree.ElementTree as ET
+"""Final bounded public map topology audit. Candidate geometry, not access advice."""
+import argparse, json, math, time, heapq, pathlib, unicodedata, xml.etree.ElementTree as ET
+from collections import defaultdict
 from datetime import datetime, timezone
 import requests
 from pyproj import Transformer
-from shapely.geometry import LineString
-from shapely.ops import unary_union, linemerge
-
-DOC="https://services1.arcgis.com/3JjYDyG3oajxU6HO/arcgis/rest/services/DOC_Walking_Experiences/FeatureServer/1"
-# Public regional envelopes: west, south, east, north; deliberately broad enough
-# to include the entire named island/park, not anyone's private address.
+# WGS84 public trail localities only. No private or user-location input.
 REGIONS={
- "Aotea": ((175.24,-36.36,175.57,-35.96),["onepoto","wairarapa","line w","te ahumata","withey","south fork","island bay","dolphin bay","ross bay"]),
- "Kawau": ((174.77,-36.49,174.95,-36.37),["coppermine","copper mine","schoolhouse bay","dispute cove","coach road"]),
- "Motuora": ((174.77,-36.54,174.83,-36.48),["still bay","macrocarpa bay","northern loop","motuora"]),
- "Rangitoto": ((174.83,-36.83,174.93,-36.74),["islington bay","wilson park","summit track","rangitoto wharf"]),
- "Tiritiri": ((174.86,-36.63,174.93,-36.57),["ridge road","ridge track","ngati paoa","northeast bay","north east bay","east coast","island loop","kawerau","wattle","hobbs beach"]),
- "Waitawa": ((175.12,-36.99,175.24,-36.89),["pawhetau","valley loop","valley track","te aroaro","mataitai bay","waitawa bay","farm track"]),
- "Tawharanui": ((174.78,-36.41,174.95,-36.34),["mystery walk","ecology trail"]),
- "Symonds Street Cemetery": ((174.755,-36.867,174.778,-36.848),["hobson walk","bishop selwyn","waiparuru","rose trail"])
+ "Aotea":[("Kaiaraara", (175.365,-36.207,175.402,-36.172)),("Te Ahumata",(175.410,-36.260,175.451,-36.228))],
+ "Kawau":[("Historic Reserve",(174.808,-36.444,174.842,-36.419))],
+ "Motuora":[("Island",(174.780,-36.520,174.807,-36.495))],
+ "Rangitoto":[("Inland corridor",(174.851,-36.814,174.906,-36.766))],
+ "Tiritiri":[("Island",(174.872,-36.615,174.906,-36.585))],
+ "Waitawa":[("Park",(175.125,-36.952,175.153,-36.930))],
+ "Tawharanui":[("Anchor Bay",(174.824,-36.382,174.854,-36.358))],
+ "Symonds Street Cemetery":[("Cemetery",(174.759,-36.862,174.772,-36.850))]
 }
 session=requests.Session()
-session.headers.update({"User-Agent":"AucklandWalks/1.0 (bounded public geometry audit; noncommercial)"})
+session.headers.update({"User-Agent":"AucklandWalks/1.0 (small public walking network geometry research)"})
 tx=Transformer.from_crs(4326,2193,always_xy=True)
-def norm(x):
-    return " ".join(re.sub(r"[^a-z0-9]+"," ",unicodedata.normalize("NFKD",str(x)).encode("ascii","ignore").decode().lower()).split())
-def relevant(x,terms): return any(norm(t) in norm(x) for t in terms)
-def get_json(url,params):
-    resp=session.get(url,params=params,timeout=45)
-    resp.raise_for_status()
-    d=resp.json()
-    if "error" in d: raise RuntimeError(str(d["error"]))
-    return d
-def line_metrics(paths, geographic=False):
-    ls=[]
-    for path in paths:
-        pts=[(float(p[0]),float(p[1])) for p in path if len(p)>=2]
-        if geographic: pts=[tx.transform(*p) for p in pts]
-        if len(pts)>=2: ls.append(LineString(pts))
-    if not ls:return None
-    u=unary_union(ls)
-    merged=linemerge(u) if u.geom_type=="MultiLineString" else u
-    parts=list(merged.geoms) if merged.geom_type=="MultiLineString" else [merged]
-    return {"unique_line_m":round(u.length,1),"sum_input_m":round(sum(l.length for l in ls),1),
-      "merged_parts":len(parts),"closed_parts":sum(p.is_ring for p in parts),
-      "endpoint_gaps_m":[round(p.boundary.distance(q.boundary),1) for p,q in zip(parts,parts[1:]) if not p.is_ring and not q.is_ring][:12],
-      "endpoints_nztm":[[list(p.coords[0]),list(p.coords[-1])] for p in parts if p.geom_type=="LineString"][:25]}
-def doc_region(box,terms):
-    params={"where":"1=1","geometry":",".join(map(str,box)),"geometryType":"esriGeometryEnvelope","inSR":4326,
-       "spatialRel":"esriSpatialRelIntersects","outFields":"OBJECTID,name,introduction,walkingAndTrampingWebPage,completionTime,hasAlerts,dateLoadedToGIS",
-       "returnGeometry":"true","outSR":2193,"f":"json","resultRecordCount":200,"resultOffset":0}
-    feats=[]
-    for _ in range(10):
-        d=get_json(DOC+"/query",params); items=d.get("features")
-        if not isinstance(items,list): raise RuntimeError("Missing features")
-        feats+=items
-        if not d.get("exceededTransferLimit"):break
-        if not items:raise RuntimeError("Empty page with transfer limit")
-        params["resultOffset"]+=len(items)
-    else:raise RuntimeError("DOC page cap exceeded")
-    rows=[]
-    for f in feats:
-        a=f.get("attributes",{})
-        # Keep every local feature for review: combined names may hide target routes.
-        rows.append({"attrs":a,"name_match":relevant(a.get("name",""),terms),"metrics":line_metrics(f.get("geometry",{}).get("paths",[]))})
-    return {"feature_count":len(feats),"features":rows}
-def small_map_region(box,terms):
-    """At most 12 small requests; deduplicate full OSM ways and never bridge missing nodes."""
-    import math
-    w,s,e,n=box
-    nx=max(1,math.ceil((e-w)/.035));ny=max(1,math.ceil((n-s)/.025))
+def norm(s):return unicodedata.normalize("NFKD",s or "").encode("ascii","ignore").decode().lower()
+def tags(el):return {x.attrib["k"]:x.attrib["v"] for x in el.findall("tag")}
+def fetch(box,city=False):
+    # Tighter city tiles to avoid 50k-node limit; cap requests per locality.
+    w,s,e,n=box; step=.007 if city else .019
+    nx=math.ceil((e-w)/step);ny=math.ceil((n-s)/step)
     if nx*ny>12:raise RuntimeError("Tile cap exceeded")
-    nodes={};ways={};relations={}
+    nodes={};ways={};errors=[]
     for i in range(nx):
         for j in range(ny):
-            bounds=(w+(e-w)*i/nx,s+(n-s)*j/ny,w+(e-w)*(i+1)/nx,s+(n-s)*(j+1)/ny)
-            r=session.get("https://api.openstreetmap.org/api/0.6/map",params={"bbox":",".join(f"{v:.7f}" for v in bounds)},timeout=35)
-            r.raise_for_status()
-            if len(r.content)>12000000:raise RuntimeError("OSM map tile too large")
-            root=ET.fromstring(r.content)
-            for node in root.findall("node"):nodes[node.attrib["id"]]=node
-            for way in root.findall("way"):ways[way.attrib["id"]]=way
-            for rel in root.findall("relation"):relations[rel.attrib["id"]]=rel
-            time.sleep(.3)
-    def tags(el):return {t.attrib["k"]:t.attrib["v"] for t in el.findall("tag")}
-    def geom(way):
-        ids=[v.attrib["ref"] for v in way.findall("nd")]
-        if any(i not in nodes for i in ids):return []
-        return [{"lon":float(nodes[i].attrib["lon"]),"lat":float(nodes[i].attrib["lat"])} for i in ids]
-    def landmark(t):return relevant(t.get("name",""),["wharf","lighthouse","lookout","mansion house"])
-    result=[]
-    for key,way in ways.items():
-        t=tags(way)
-        if (t.get("highway") and relevant(t.get("name",""),terms)) or landmark(t):
-            result.append({"type":"way","id":int(key),"tags":t,"geometry":geom(way)})
-    for key,node in nodes.items():
-        t=tags(node)
-        if landmark(t):result.append({"type":"node","id":int(key),"tags":t,"lat":float(node.attrib["lat"]),"lon":float(node.attrib["lon"])})
-    for key,rel in relations.items():
-        t=tags(rel)
-        if t.get("route") in {"hiking","foot","walking"} and relevant(t.get("name",""),terms):
-            members=[m.attrib["ref"] for m in rel.findall("member") if m.attrib["type"]=="way"]
-            # Incomplete relation must not produce a deceptively short measurement.
-            geoms=[geom(ways[i]) for i in members if i in ways]
-            result.append({"type":"relation","id":int(key),"tags":t,"members":[{"type":"way","geometry":g} for g in geoms] if len(geoms)==len(members) and all(geoms) else []})
-    return {"elements":result}
-
-def osm_region(box,terms):
-    # One named-way/relation request per region. All coordinates are public.
-    w,s,e,n=box
-    # Search only geographic region and named walking route candidates.
-    def rx(t):
-        x=norm(t)
-        return "".join({"a":"[aā]","e":"[eē]","i":"[iī]","o":"[oō]","u":"[uū]"," ":"[ _-]*"}.get(c,re.escape(c)) for c in x)
-    pattern="|".join(rx(t) for t in terms)
-    bbox=f"{s},{w},{n},{e}"
-    query=f'[out:json][timeout:30];(way["highway"]["name"~"{pattern}",i]({bbox});relation["route"~"hiking|foot|walking"]["name"~"{pattern}",i]({bbox});nwr["name"~"wharf|lighthouse|lookout|mansion house",i]({bbox}););out geom;'
-    try:
-        data=get_json("https://overpass.kumi.systems/api/interpreter",{"data":query})
-        if data.get("remark") or not isinstance(data.get("elements"),list):raise RuntimeError("Invalid mirror response")
-        source="Overpass mirror"
-    except Exception as exc:
-        # Avoid downloading entire islands in large map API requests. Small areas only.
-        if (e-w)*(n-s)>0.009:raise RuntimeError("Mirror failed; region too large for bounded map fallback") from exc
-        data=small_map_region(box,terms)
-        source="OSM API tiled map"
-
-    if data.get("remark"):raise RuntimeError(data["remark"])
-    if not isinstance(data.get("elements"),list):raise RuntimeError("Missing OSM elements")
-    rows=[]
-    for el in data["elements"]:
-        tags=el.get("tags",{})
-        ways=[el] if el["type"]=="way" else [m for m in el.get("members",[]) if m.get("type")=="way"]
-        paths=[[(p["lon"],p["lat"]) for p in w.get("geometry",[]) if "lon" in p and "lat" in p] for w in ways]
-        rows.append({"type":el["type"],"id":el["id"],"name":tags.get("name"),"tags":{k:tags[k] for k in ["highway","route","access","foot","surface","oneway"] if k in tags},"metrics":line_metrics(paths,True),
-                     "point_nztm":list(tx.transform(el["lon"],el["lat"])) if el["type"]=="node" and "lon" in el and "lat" in el else None})
-    return {"source":source,"element_count":len(rows),"features":rows}
+            b=(w+(e-w)*i/nx,s+(n-s)*j/ny,w+(e-w)*(i+1)/nx,s+(n-s)*(j+1)/ny)
+            try:
+                r=session.get("https://api.openstreetmap.org/api/0.6/map",params={"bbox":",".join(f"{v:.7f}" for v in b)},timeout=25)
+                r.raise_for_status()
+                if len(r.content)>12000000:raise RuntimeError("Oversized tile")
+                root=ET.fromstring(r.content)
+                for z in root.findall("node"):nodes[z.attrib["id"]]=z
+                for z in root.findall("way"):ways[z.attrib["id"]]=z
+            except Exception as exc:errors.append({"bbox":b,"error":str(exc)[:200]})
+            time.sleep(.5)
+    return nodes,ways,errors,nx*ny
+def graph_data(nodes,ways,box):
+    xy={k:tx.transform(float(v.attrib["lon"]),float(v.attrib["lat"])) for k,v in nodes.items()}
+    adj=defaultdict(list); feats=[]; skipped=0
+    allowed={"path","footway","track","steps","pedestrian","unclassified","service","residential","living_street","tertiary","secondary"}
+    for k,w in ways.items():
+        t=tags(w)
+        if t.get("highway") not in allowed and t.get("man_made")!="pier":continue
+        if t.get("area")=="yes" or t.get("foot") in {"no","private"} or t.get("access") in {"private","no","agricultural","forestry"} or t.get("construction") or t.get("highway")=="construction":continue
+        ids=[p.attrib["ref"] for p in w.findall("nd")]
+        if len(ids)<2 or any(i not in xy for i in ids):skipped+=1;continue
+        dist=0
+        for a,b in zip(ids,ids[1:]):
+            m=math.dist(xy[a],xy[b]);dist+=m
+            adj[a].append((b,m,k));adj[b].append((a,m,k))
+        feats.append({"id":k,"name":t.get("name",""),"m":round(dist,1),"start":ids[0],"end":ids[-1],"nodes":ids,"tags":{k:t[k] for k in ("highway","man_made","foot","access","surface","bridge","ford") if k in t}})
+    landmarks=[]
+    for k,n in nodes.items():
+        t=tags(n);name=t.get("name","")
+        if name and (t.get("tourism") or t.get("historic") or t.get("natural") or t.get("amenity") in {"parking","grave_yard"} or t.get("man_made") or any(x in norm(name) for x in ["wharf","lighthouse","lookout","track","bay","hut","junction","cemetery","car park"])):
+            lon,lat=float(n.attrib["lon"]),float(n.attrib["lat"])
+            if box[0] <= lon <= box[2] and box[1] <= lat <= box[3]:
+                landmarks.append({"id":k,"name":name,"xy":xy[k]})
+    return xy,adj,feats,landmarks,skipped
+def shortest(adj,a,b):
+    q=[(0,a)];dist={a:0};prev={}
+    while q:
+        cost,node=heapq.heappop(q)
+        if cost!=dist.get(node):continue
+        if node==b:
+            ids=[];cur=b
+            while cur!=a:
+                parent,way=prev[cur];ids.append(way);cur=parent
+            return cost,list(dict.fromkeys(reversed(ids)))
+        for nxt,m,w in adj[node]:
+            v=cost+m
+            if v<dist.get(nxt,float("inf")):
+                dist[nxt]=v;prev[nxt]=(node,w);heapq.heappush(q,(v,nxt))
+    return None
+def via(xy,adj,points):
+    snaps=[]
+    for p in points:
+        if not adj:return {"error":"empty graph"}
+        n=min(adj,key=lambda n:math.dist(xy[n],p));gap=math.dist(xy[n],p)
+        snaps.append({"node":n,"gap_m":round(gap,1)})
+    if any(s["gap_m"]>25 for s in snaps):return {"error":"waypoint >25m from eligible mapped node","snaps":snaps}
+    legs=[]
+    for a,b in zip(snaps,snaps[1:]):
+        result=shortest(adj,a["node"],b["node"])
+        if result is None:return {"error":"disconnected mapped graph","snaps":snaps,"legs":legs}
+        legs.append({"m":round(result[0],1),"ways":result[1]})
+    return {"m":round(sum(l["m"] for l in legs),1),"snaps":snaps,"legs":legs,"caution":"Mapped shortest legs through fixed waypoints, not automatically the official route. Snap gaps not counted; inspect named way IDs and restrictions."}
+def candidates(region,xy,adj,landmarks):
+    if region=="Rangitoto":
+        # Prior OSM named Islington Bay Road endpoints and exact public wharf POI nodes.
+        return {"inland_wharf_to_wharf":via(xy,adj,[(1766142.2908,5924682.1435),(1766053.6174,5924948.9221),(1766229.6844,5925028.5114),(1768411.3379,5927785.1587),(1769073.1045,5928157.0009),(1769109.2983,5928018.9894)])}
+    if region=="Tiritiri":
+        lights=[p for p in landmarks if "lighthouse" in norm(p["name"])]
+        if not lights:return {"error":"No named lighthouse node; inspect mapped graph"}
+        light=min(lights,key=lambda p:math.dist(p["xy"],(1769684.56,5947224.36)))["xy"]
+        wharf=(1768855.9202,5947189.6651)
+        # Ridge junction and named track anchors recovered in pass 2.
+        kaw=(1768966.8984,5947924.1879); north=(1768292.2868,5948832.9041)
+        east=(1768648.3613,5948394.3561)
+        northern=[(1768446.8474,5948120.8882),north,(1768270.7953,5948656.3028),east,(1769583.2745,5947560.8498),light]
+        return {"ridge_candidate":via(xy,adj,[kaw,light]),"combined_east_candidate":via(xy,adj,[kaw]+northern),"island_loop_candidate":via(xy,adj,[wharf,(1768745.2123,5947630.6132),kaw]+northern+[(1769538.0170,5947192.8896),(1769025.4789,5947191.9020),wharf])}
+    return {}
 def main():
-    import argparse
-    ap=argparse.ArgumentParser(); ap.add_argument("--region",choices=list(REGIONS));ap.add_argument("--self-test",action="store_true");args=ap.parse_args()
-    if args.self_test:
-        m=line_metrics([[(0,0),(3,4)],[(3,4),(6,8)]])
-        assert m["unique_line_m"]==10 and m["merged_parts"]==1
-        m=line_metrics([[(0,0),(3,4)],[(3,4),(0,0)]])
-        assert m["unique_line_m"]==5 and m["sum_input_m"]==10
-        assert relevant("Ngāti Paoa Track",["ngati paoa"])
+    ap=argparse.ArgumentParser();ap.add_argument("--region",choices=list(REGIONS));ap.add_argument("--self-test",action="store_true");a=ap.parse_args()
+    if a.self_test:
+        g={"a":[("b",3,"x")],"b":[("a",3,"x"),("c",4,"y")],"c":[("b",4,"y")]}
+        assert shortest(g,"a","c")== (7,["x","y"])
+        assert shortest(g,"a","z") is None
+        assert via({"a":(0,0),"b":(3,0),"c":(7,0)},g,[(0,0),(7,0)])["m"]==7
         print("SELF_TEST_OK");return
-    box,terms=REGIONS[args.region]
-    result={"region":args.region,"queried_utc":datetime.now(timezone.utc).isoformat(),"sources":{},"errors":{},"caution":"Candidate line lengths only, not return or loop estimates. Exact route endpoints, disconnected sections, direction and access require independent review."}
-    try:
-        control=get_json(DOC+"/query",{"where":"1=1","returnCountOnly":"true","f":"json"})
-        if not isinstance(control.get("count"),int) or control["count"]<=0:raise RuntimeError("DOC source health check failed")
-        result["sources"]["DOC"]=doc_region(box,terms)
-    except Exception as e:result["errors"]["DOC"]=f"{type(e).__name__}: {e}"
-    try:result["sources"]["OSM"]=osm_region(box,terms)
-    except Exception as e:result["errors"]["OSM"]=f"{type(e).__name__}: {e}"
-    path=pathlib.Path("named-route-candidates.json")
-    path.write_text(json.dumps(result,indent=2),encoding="utf-8")
-    print("REGION_RESULT="+json.dumps(result,separators=(",",":")),flush=True)
-    if not result["sources"]:raise SystemExit(1)
+    out={"region":a.region,"queried_utc":datetime.now(timezone.utc).isoformat(),"localities":[]}
+    full=[]
+    for label,box in REGIONS[a.region]:
+        nodes,ways,errors,tiles=fetch(box,a.region=="Symonds Street Cemetery")
+        xy,adj,feats,landmarks,skipped=graph_data(nodes,ways,box)
+        routes=candidates(a.region,xy,adj,landmarks) if not errors else {"error":"partial tile retrieval; no endpoint routing"}
+        result={"label":label,"box":box,"tiles":tiles,"tile_errors":errors,"graph_nodes":len(adj),"ways":len(feats),"unnamed_ways":sum(not f["name"] for f in feats),"incomplete_ways_skipped":skipped,"landmarks":landmarks[:60],"named_features":[{k:v for k,v in f.items() if k!="nodes"} for f in feats if f["name"]][:100],"candidates":routes}
+        out["localities"].append(result)
+        full.append({"summary":result,"ways":feats,"nztm_nodes":{n:xy[n] for n in adj}})
+    pathlib.Path("named-route-candidates.json").write_text(json.dumps({"summary":out,"graphs":full}),encoding="utf-8")
+    print("TARGETED_RESULT="+json.dumps(out,separators=(",",":")),flush=True)
+    if all(x["graph_nodes"]==0 for x in out["localities"]):raise SystemExit("No eligible graph retrieved")
 if __name__=="__main__":main()
